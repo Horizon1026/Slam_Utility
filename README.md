@@ -39,7 +39,7 @@ Defined some basic datatype or operations for slam algorithm.
 - glfw3（`sudo apt install libglfw3-dev`）（only for test）
 - dw (`sudo apt install libdw-dev`)
 - onnxruntime (pre-built library, only for test_onnx)
-- nanoflann（bundled in src/data_struct/kd_tree）
+- nanoflann（bundled in 3rd_libraries/nanoflann）
 - backward-cpp（bundled in 3rd_libraries/backward）
 
 # Compile and Run
