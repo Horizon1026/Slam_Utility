@@ -33,6 +33,12 @@ namespace slam_utility {
     if (__VA_ARGS__) {                                                                                                                                         \
         return nullptr;                                                                                                                                        \
     }
+#define RETURN_VALUE_IF(condition, value)                                                                                                                      \
+    do {                                                                                                                                                       \
+        if (condition) {                                                                                                                                       \
+            return (value);                                                                                                                                    \
+        }                                                                                                                                                      \
+    } while (false)
 #define RETURN_IF(...)                                                                                                                                         \
     if (__VA_ARGS__) {                                                                                                                                         \
         return;                                                                                                                                                \
