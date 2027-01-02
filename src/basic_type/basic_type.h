@@ -3317,6 +3317,7 @@ using MatImgF = Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowM
 
 using SuperpointDescriptorType = Eigen::Matrix<float, 256, 1>;
 using DiskDescriptorType = Eigen::Matrix<float, 128, 1>;
+using XFeatDescriptorType = Eigen::Matrix<float, 64, 1>;
 
 }  // namespace slam_utility
 

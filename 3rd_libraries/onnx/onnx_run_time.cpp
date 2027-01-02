@@ -1,225 +1,199 @@
 #include "onnx_run_time.h"
+
 #include "slam_log_reporter.h"
-#include "slam_operations.h"
-#include "tick_tock.h"
 
-bool OnnxRuntime::ConvertMatrixToTensor(const Ort::MemoryInfo &memory_info, MatrixTensor &tensor) {
-    return ConvertMatrixToTensor(tensor.mat, memory_info, tensor.value);
-}
+#include "algorithm"
 
-bool OnnxRuntime::ConvertMatrixToTensor(const MatImgF &matrix, const Ort::MemoryInfo &memory_info, Ort::Value &tensor) {
-    const std::vector<int64_t> input_tensor_shape = {
-        static_cast<int64_t>(1),
-        static_cast<int64_t>(matrix.rows()),
-        static_cast<int64_t>(matrix.cols())};
-    tensor = Ort::Value::CreateTensor<float>(memory_info,
-        const_cast<float *>(matrix.data()), matrix.rows() * matrix.cols(),
-        input_tensor_shape.data(), input_tensor_shape.size()
-    );
-    return true;
-}
+bool OnnxRuntime::Initialize(const Options &options) {
+    *this = OnnxRuntime();
+    const auto CreateSession = [&](bool enable_cuda) {
+        static Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "OnnxRuntime");
+        Ort::SessionOptions session_options;
+        session_options.SetLogSeverityLevel(options.kLogSeverityLevel);
+        session_options.SetGraphOptimizationLevel(ORT_ENABLE_EXTENDED);
+        session_options.SetIntraOpNumThreads(options.kIntraOpNumThreads);
+        if (enable_cuda) {
+            OrtCUDAProviderOptions cuda_options {};
+            cuda_options.device_id = options.kDeviceId;
+            cuda_options.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchHeuristic;
+            session_options.AppendExecutionProvider_CUDA(cuda_options);
+        }
+        session_ = Ort::Session(environment, options.kModelFileNameWithPath.c_str(), session_options);
+        using_cuda_ = enable_cuda;
+    };
 
-bool OnnxRuntime::ConvertImageToTensor(const GrayImage &image, const Ort::MemoryInfo &memory_info, MatrixTensor &tensor) {
-    RETURN_FALSE_IF(!image.ToMatImgF(tensor.mat));
-    const int32_t channel = 1;
-    return ConvertImageToTensor(memory_info, channel, tensor);
-}
-
-bool OnnxRuntime::ConvertImageToTensor(const RgbImage &image, const Ort::MemoryInfo &memory_info, MatrixTensor &tensor) {
-    MatImgF img_sorted_by_pixel;
-    RETURN_FALSE_IF(!image.ToMatImgF(img_sorted_by_pixel));
-
-    // Resort rgb image matrix by channel.
-    tensor.mat.setZero(img_sorted_by_pixel.rows(), img_sorted_by_pixel.cols());
-    const int32_t image_rows = image.rows();
-    const int32_t image_cols = image.cols();
-    const int32_t channel_step = image_rows * image_cols;
-    for (int32_t row = 0; row < image_rows; ++row) {
-        for (int32_t col = 0; col < image_cols; ++col) {
-            const int32_t base_idx_1 = row * image_cols + col;
-            const int32_t base_idx_2 = base_idx_1 * 3;
-            tensor.mat.data()[base_idx_1] = img_sorted_by_pixel.data()[base_idx_2];
-            tensor.mat.data()[base_idx_1 + channel_step] = img_sorted_by_pixel.data()[base_idx_2 + 1];
-            tensor.mat.data()[base_idx_1 + 2 * channel_step] = img_sorted_by_pixel.data()[base_idx_2 + 2];
+    if (options.kEnableCuda) {
+        try {
+            CreateSession(true);
+        } catch (const Ort::Exception &e) {
+            ReportWarn("[OnnxRuntime] CUDA session failed, retrying on CPU. " << e.what());
         }
     }
-    const int32_t channel = 3;
-    return ConvertImageToTensor(memory_info, channel, tensor);
-}
-
-bool OnnxRuntime::ConvertImageToTensor(const Ort::MemoryInfo &memory_info, const int32_t channel, MatrixTensor &tensor) {
-    const std::vector<int64_t> input_tensor_shape = {
-        static_cast<int64_t>(1),
-        static_cast<int64_t>(channel),
-        static_cast<int64_t>(tensor.mat.rows() / channel),
-        static_cast<int64_t>(tensor.mat.cols())};
-    tensor.value = Ort::Value::CreateTensor<float>(memory_info,
-        const_cast<float *>(tensor.mat.data()), tensor.mat.rows() * tensor.mat.cols(),
-        input_tensor_shape.data(), input_tensor_shape.size()
-    );
-    return true;
-}
-
-bool OnnxRuntime::ConvertGrayImageToRgbTensor(const GrayImage &image, const Ort::MemoryInfo &memory_info, MatrixTensor &tensor) {
-    MatImgF img_per_channel;
-    RETURN_FALSE_IF(!image.ToMatImgF(img_per_channel));
-    tensor.mat.setZero(img_per_channel.rows() * 3, img_per_channel.cols());
-    for (int32_t i = 0; i < 3; ++i) {
-        tensor.mat.block(i * img_per_channel.rows(), 0, img_per_channel.rows(), img_per_channel.cols()) = img_per_channel;
-    }
-    const int32_t channel = 3;
-    return ConvertImageToTensor(memory_info, channel, tensor);
-}
-
-template bool OnnxRuntime::ConvertTensorToImageMatrice<float>(const Ort::Value &tensor_value, std::vector<Eigen::Map<const TMatImg<float>>> &image_matrices);
-template bool OnnxRuntime::ConvertTensorToImageMatrice<double>(const Ort::Value &tensor_value, std::vector<Eigen::Map<const TMatImg<double>>> &image_matrices);
-template bool OnnxRuntime::ConvertTensorToImageMatrice<int32_t>(const Ort::Value &tensor_value, std::vector<Eigen::Map<const TMatImg<int32_t>>> &image_matrices);
-template bool OnnxRuntime::ConvertTensorToImageMatrice<int64_t>(const Ort::Value &tensor_value, std::vector<Eigen::Map<const TMatImg<int64_t>>> &image_matrices);
-template <typename T>
-bool OnnxRuntime::ConvertTensorToImageMatrice(const Ort::Value &tensor_value, std::vector<Eigen::Map<const TMatImg<T>>> &image_matrices) {
-    const auto &tensor_info = tensor_value.GetTensorTypeAndShapeInfo();
-    const std::vector<int64_t> &tensor_dims = tensor_info.GetShape();
-
-    uint32_t num_of_matrices = 1;
-    if (tensor_dims.size() >= 2) {
-        for (uint32_t i = 0; i < tensor_dims.size() - 2; ++i) {
-            num_of_matrices *= tensor_dims[i];
-        }
-    }
-    image_matrices.clear();
-    if (image_matrices.capacity() < num_of_matrices) {
-        image_matrices.reserve(num_of_matrices);
-    }
-
-    const T *data = reinterpret_cast<const T *>(tensor_value.GetTensorRawData());
-    const int32_t rows = tensor_dims.size() < 2 ? 1 : tensor_dims[tensor_dims.size() - 2];
-    const int32_t cols = tensor_dims[tensor_dims.size() - 1];
-    const int32_t step = rows * cols;
-    for (uint32_t idx = 0; idx < num_of_matrices; ++idx) {
-        image_matrices.emplace_back(data + step * idx, rows, cols);
-    }
-
-    return true;
-}
-
-bool OnnxRuntime::GetSessionIO(const Ort::Session &session,
-                               std::vector<std::string> &inputs_name,
-                               std::vector<std::string> &outputs_name) {
-    RETURN_FALSE_IF(!session);
-    Ort::AllocatorWithDefaultOptions allocator;
-    const uint32_t num_of_inputs = session.GetInputCount();
-    inputs_name.clear();
-    for (uint32_t i = 0; i < num_of_inputs; ++i) {
-        inputs_name.emplace_back(session.GetInputNameAllocated(i, allocator).get());
-    }
-
-    const uint32_t num_of_outputs = session.GetOutputCount();
-    outputs_name.clear();
-    for (uint32_t i = 0; i < num_of_outputs; ++i) {
-        outputs_name.emplace_back(session.GetOutputNameAllocated(i, allocator).get());
-    }
-    return true;
-}
-
-void OnnxRuntime::ReportInformationOfSession(const Ort::Session &session) {
-    Ort::AllocatorWithDefaultOptions allocator;
-    ReportInfo("[OnnxRuntime] Information of session:");
-
-    const uint32_t num_of_inputs = session.GetInputCount();
-    ReportInfo(">> Session has " << num_of_inputs << " inputs:");
-    for (uint32_t i = 0; i < num_of_inputs; ++i) {
-        const Ort::TypeInfo type_info = session.GetInputTypeInfo(i);
-        const std::string name = session.GetInputNameAllocated(i, allocator).get();
-        ReportInformationOfTensor(type_info, name);
-    }
-
-    const uint32_t num_of_outputs = session.GetOutputCount();
-    ReportInfo(">> Session has " << num_of_outputs << " outputs:");
-    for (uint32_t i = 0; i < num_of_outputs; ++i) {
-        const Ort::TypeInfo type_info = session.GetOutputTypeInfo(i);
-        const std::string name = session.GetOutputNameAllocated(i, allocator).get();
-        ReportInformationOfTensor(type_info, name);
-    }
-}
-
-void OnnxRuntime::ReportInformationOfTensor(const Ort::TypeInfo &type_info, const std::string &name) {
-    const Ort::ConstTensorTypeAndShapeInfo tensor_info = type_info.GetTensorTypeAndShapeInfo();
-    const std::vector<int64_t> dims = tensor_info.GetShape();
-    const ONNXTensorElementDataType type = tensor_info.GetElementType();
-    const std::string type_name = GetTensorDataTypeName(type);
-
-    ReportText(std::setw(12) << "   [" << type_name << "] - [" GREEN << name << RESET_COLOR "] - [");
-    for (uint32_t j = 0; j < dims.size() - 1; ++j) {
-        ReportText(dims[j] << ", ");
-    }
-    ReportText(dims.back() << "]\n");
-}
-
-void OnnxRuntime::ReportInformationOfOrtValue(const Ort::Value &value) {
-    const auto &tensor_info = value.GetTensorTypeAndShapeInfo();
-    const auto &element_type = tensor_info.GetElementType();
-    const std::vector<int64_t> &dims = tensor_info.GetShape();
-
-    std::string tensor_dims_str = "[";
-    for (uint32_t j = 0; j < dims.size() - 1; ++j) {
-        tensor_dims_str += std::to_string(dims[j]) + ", ";
-    }
-    tensor_dims_str += std::to_string(dims.back()) + "]";
-    const std::string type_name = GetTensorDataTypeName(element_type);
-    ReportInfo("[OnnxRuntime] Value tensor type: [" << type_name << "]. Dimensions: " << tensor_dims_str);
-}
-
-
-bool OnnxRuntime::TryToEnableCuda(Ort::SessionOptions &session_options) {
-    // Enable GPU for ONNX Runtime 1.20.
-    bool use_gpu = false;
-    OrtCUDAProviderOptions cuda_options;
-    cuda_options.device_id = 0;
-    cuda_options.arena_extend_strategy = 0;
-    cuda_options.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchExhaustive;
-    cuda_options.do_copy_in_default_stream = 1;
 
     try {
-        session_options.AppendExecutionProvider_CUDA(cuda_options);
-        use_gpu = true;
-        ReportInfo("[OnnxRuntime] Succeed to enable CUDA GPU acceleration.");
-
-        // Set thread number to be 1 for GPU is better.
-        session_options.SetIntraOpNumThreads(1);
-        session_options.SetInterOpNumThreads(1);
+        if (!session_) {
+            CreateSession(false);
+        }
+        Ort::AllocatorWithDefaultOptions allocator;
+        for (size_t i = 0; i < session_.GetInputCount(); ++i) {
+            input_names_.emplace_back(session_.GetInputNameAllocated(i, allocator).get());
+            inputs_.emplace_back(nullptr);
+        }
+        for (size_t i = 0; i < session_.GetOutputCount(); ++i) {
+            output_names_.emplace_back(session_.GetOutputNameAllocated(i, allocator).get());
+        }
+        for (const auto &name: input_names_) {
+            input_name_ptrs_.push_back(name.c_str());
+        }
+        for (const auto &name: output_names_) {
+            output_name_ptrs_.push_back(name.c_str());
+        }
     } catch (const Ort::Exception &e) {
-        ReportError("[OnnxRuntime] Failed to enable CUDA: " << e.what() << ". Falling back to CPU execution.");
-        use_gpu = false;
-
-        // Set default thread number for CPU using.
-        session_options.SetIntraOpNumThreads(0);
-        session_options.SetInterOpNumThreads(0);
+        ReportError("[OnnxRuntime] Failed to load " << options.kModelFileNameWithPath << ". " << e.what());
+        *this = OnnxRuntime();
+        return false;
     }
-
-    return use_gpu;
+    ReportInfo("[OnnxRuntime] Loaded " << options.kModelFileNameWithPath << (using_cuda_ ? " on CUDA." : " on CPU."));
+    return true;
 }
 
-std::string OnnxRuntime::GetTensorDataTypeName(const ONNXTensorElementDataType &type) {
-    std::string type_name;
-    switch (type) {
-        case ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: type_name = "FLOAT"; break;
-        case ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8: type_name = "UINT8"; break;
-        case ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8: type_name = "INT8"; break;
-        case ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16: type_name = "UINT16"; break;
-        case ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16: type_name = "INT16"; break;
-        case ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32: type_name = "INT32"; break;
-        case ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64: type_name = "INT64"; break;
-        case ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING: type_name = "STRING"; break;
-        case ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL: type_name = "BOOL"; break;
-        case ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16: type_name = "FLOAT16"; break;
-        case ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE: type_name = "DOUBLE"; break;
-        case ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32: type_name = "UINT32"; break;
-        case ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64: type_name = "UINT64"; break;
-        default: type_name = "UNKNOWN(" + std::to_string(type) + ")"; break;
+float *OnnxRuntime::PrepareInput(std::string_view name, const std::vector<int64_t> &shape) {
+    if (!session_) {
+        ReportError("[OnnxRuntime] Initialize the session before setting an input.");
+        return nullptr;
     }
-    return type_name;
+    const auto it = std::find(input_names_.begin(), input_names_.end(), name);
+    if (it == input_names_.end()) {
+        ReportError("[OnnxRuntime] Unknown input " << name);
+        return nullptr;
+    }
+    const size_t index = it - input_names_.begin();
+    auto &tensor = inputs_[index];
+    if (std::any_of(shape.begin(), shape.end(), [](int64_t dim) {
+            return dim <= 0;
+        })) {
+        tensor = Ort::Value(nullptr);
+        return nullptr;
+    }
+    try {
+        if (!tensor || tensor.GetTensorTypeAndShapeInfo().GetShape() != shape) {
+            const auto type = session_.GetInputTypeInfo(index);
+            const auto info = type.GetTensorTypeAndShapeInfo();
+            if (!info || info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+                tensor = Ort::Value(nullptr);
+                ReportError("[OnnxRuntime] Expected a float tensor for " << name);
+                return nullptr;
+            }
+            const auto dims = info.GetShape();
+            if (!std::equal(dims.begin(), dims.end(), shape.begin(), shape.end(), [](int64_t dim, int64_t n) {
+                    return dim < 0 || dim == n;
+                })) {
+                tensor = Ort::Value(nullptr);
+                ReportError("[OnnxRuntime] Unexpected shape for " << name);
+                return nullptr;
+            }
+            Ort::AllocatorWithDefaultOptions allocator;
+            tensor = Ort::Value::CreateTensor<float>(allocator, shape.data(), shape.size());
+        }
+        return tensor.GetTensorMutableData<float>();
+    } catch (const Ort::Exception &e) {
+        tensor = Ort::Value(nullptr);
+        ReportError("[OnnxRuntime] Failed to prepare " << name << ". " << e.what());
+        return nullptr;
+    }
 }
 
-std::string OnnxRuntime::GetTensorDataTypeName(const int32_t &type_idx) {
-    return GetTensorDataTypeName(static_cast<ONNXTensorElementDataType>(type_idx));
+bool OnnxRuntime::SetInput(std::string_view name, const GrayImage &image) {
+    float *data = PrepareInput(name, {1, 1, image.data() ? image.rows() : 0, image.cols()});
+    RETURN_FALSE_IF(data == nullptr);
+    Eigen::Map<MatImgF> input(data, image.rows(), image.cols());
+    input = Eigen::Map<const MatImg>(image.data(), image.rows(), image.cols()).cast<float>() / 255.0f;
+    return true;
 }
+
+bool OnnxRuntime::SetInput(std::string_view name, const RgbImage &image) {
+    float *data = PrepareInput(name, {1, 3, image.data() ? image.rows() : 0, image.cols()});
+    RETURN_FALSE_IF(data == nullptr);
+    const int64_t pixels = static_cast<int64_t>(image.rows()) * image.cols();
+    Eigen::Map<MatImgF> input(data, 3, pixels);
+    input = Eigen::Map<const MatImg>(image.data(), pixels, 3).transpose().cast<float>() / 255.0f;
+    return true;
+}
+
+bool OnnxRuntime::SetInput(std::string_view name, std::span<const float> values) {
+    float *data = PrepareInput(name, {1, static_cast<int64_t>(values.size())});
+    RETURN_FALSE_IF(data == nullptr);
+    std::copy(values.begin(), values.end(), data);
+    return true;
+}
+
+bool OnnxRuntime::SetInput(std::string_view name, const Eigen::Ref<const MatImgF> &matrix) {
+    float *data = PrepareInput(name, {1, matrix.rows(), matrix.cols()});
+    RETURN_FALSE_IF(data == nullptr);
+    Eigen::Map<MatImgF>(data, matrix.rows(), matrix.cols()) = matrix;
+    return true;
+}
+
+bool OnnxRuntime::Inference() {
+    outputs_.clear();
+    if (!session_ || std::any_of(inputs_.begin(), inputs_.end(), [](const auto &input) {
+            return !input;
+        })) {
+        ReportError("[OnnxRuntime] Missing session or input tensor.");
+        return false;
+    }
+    try {
+        outputs_ = session_.Run(Ort::RunOptions {nullptr}, input_name_ptrs_.data(), inputs_.data(), inputs_.size(), output_name_ptrs_.data(),
+                                output_name_ptrs_.size());
+    } catch (const Ort::Exception &e) {
+        ReportError("[OnnxRuntime] Inference failed. " << e.what());
+        return false;
+    }
+    return true;
+}
+
+template <typename T>
+bool OnnxRuntime::GetOutput(std::string_view name, Output<T> &matrices) const {
+    matrices.clear();
+    const auto it = std::find(output_names_.begin(), output_names_.end(), name);
+    if (it == output_names_.end() || outputs_.empty()) {
+        ReportError("[OnnxRuntime] Missing output " << name);
+        return false;
+    }
+    try {
+        const auto &tensor = outputs_[it - output_names_.begin()];
+        if (!tensor.IsTensor()) {
+            ReportError("[OnnxRuntime] Expected a tensor for " << name);
+            return false;
+        }
+        const auto info = tensor.GetTensorTypeAndShapeInfo();
+        if (info.GetElementType() != Ort::TypeToTensorType<T>::type) {
+            ReportError("[OnnxRuntime] Unexpected data type for " << name);
+            return false;
+        }
+        const auto shape = info.GetShape();
+        const int64_t cols = shape.empty() ? 1 : shape.back();
+        const int64_t rows = shape.size() < 2 ? 1 : shape[shape.size() - 2];
+        int64_t planes = 1;
+        for (size_t i = 0; i + 2 < shape.size(); ++i) {
+            planes *= shape[i];
+        }
+        const T *data = tensor.GetTensorData<T>();
+        matrices.reserve(planes);
+        for (int64_t i = 0; i < planes; ++i) {
+            matrices.emplace_back(data, rows, cols);
+            if (rows && cols) {
+                data += rows * cols;
+            }
+        }
+    } catch (const Ort::Exception &e) {
+        ReportError("[OnnxRuntime] Failed to read " << name << ". " << e.what());
+        return false;
+    }
+    return true;
+}
+
+template bool OnnxRuntime::GetOutput<float>(std::string_view, Output<float> &) const;
+template bool OnnxRuntime::GetOutput<double>(std::string_view, Output<double> &) const;
+template bool OnnxRuntime::GetOutput<int32_t>(std::string_view, Output<int32_t> &) const;
+template bool OnnxRuntime::GetOutput<int64_t>(std::string_view, Output<int64_t> &) const;
